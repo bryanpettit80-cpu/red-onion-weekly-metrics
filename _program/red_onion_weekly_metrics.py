@@ -5247,7 +5247,7 @@ def _write_master_workbook_base(
         ("Date Coverage", format_date_range(min(r.report_date for r in records), max(r.report_date for r in records))
          if records else "No source reports; declared closure period " + format_date_range(public_start, public_end)),
         ("Public Snapshot Dates", format_date_range(public_start, public_end)),
-        ("Public Exclude Patterns", ", ".join(config.get("public_exclude_name_contains", []))),
+        ("Public Exclude Pattern Count", len(config.get("public_exclude_name_contains", []))),
         ("Dashboard Exclude Patterns", ", ".join(config.get("dashboard_exclude_name_contains", []))),
         ("Ranking Minimum Guest Count", rank_min_guest_count),
         (

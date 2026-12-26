@@ -23,6 +23,22 @@ def test_missing_config_uses_valid_defaults(tmp_path: Path) -> None:
     assert config is not config_module.DEFAULT_CONFIG
 
 
+def test_local_config_adds_private_exclusions_to_shared_patterns(tmp_path: Path) -> None:
+    field = "public_exclude_name_contains"
+    path = write_config(tmp_path / "config.json", {field: ["Shared POS"]})
+    write_config(tmp_path / "config.local.json", {field: ["Example Person", "Shared POS"]})
+
+    assert metrics.load_config(path)[field] == ["Shared POS", "Example Person"]
+
+
+def test_local_config_rejects_unrelated_settings(tmp_path: Path) -> None:
+    path = write_config(tmp_path / "config.json", {})
+    write_config(tmp_path / "config.local.json", {"closed_dates": {}})
+
+    with pytest.raises(config_module.ConfigError, match="closed_dates"):
+        metrics.load_config(path)
+
+
 def test_partial_config_is_deep_merged(tmp_path: Path) -> None:
     path = write_config(
         tmp_path / "config.json",

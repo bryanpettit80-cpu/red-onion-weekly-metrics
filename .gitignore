@@ -11,6 +11,7 @@ debug.log
 /_program/.pytest-usability-contract/
 /_program/.pytest-usability-one/
 /_program/.test-tmp-model-validation/
+/_program/red_onion_config.local.json
 
 # Excel source data, generated workbooks, and archives are business data, not source code.
 *.xls

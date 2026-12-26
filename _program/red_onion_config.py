@@ -112,13 +112,6 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "Banquet",
         "Takeout",
         "Server Server",
-        "Example Person 01",
-        "Example Person 02",
-        "Example Person 03",
-        "Example Person 04",
-        "Example Person 05",
-        "Example Person 06",
-        "Example Person 07",
         "AGM",
         "manager",
     ],
@@ -645,7 +638,18 @@ def validate_config_payload(payload: dict[str, Any]) -> dict[str, Any]:
 
 
 def load_config(path: Path) -> dict[str, Any]:
-    return validate_config_payload(_read_user_config(path))
+    payload = _read_user_config(path)
+    local_path = path.with_name(f"{path.stem}.local{path.suffix}")
+    local_payload = _read_user_config(local_path)
+    field = "public_exclude_name_contains"
+    _reject_unknown_fields(local_payload, {field}, "local configuration")
+    if field in local_payload:
+        shared_patterns = _validate_string_list(
+            payload.get(field, DEFAULT_CONFIG[field]), field
+        )
+        local_patterns = _validate_string_list(local_payload[field], field)
+        payload[field] = list(dict.fromkeys(shared_patterns + local_patterns))
+    return validate_config_payload(payload)
 
 
 def build_parser() -> argparse.ArgumentParser:

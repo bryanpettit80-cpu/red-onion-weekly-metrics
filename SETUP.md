@@ -30,6 +30,12 @@ are not requirements for ordinary reporting. Excel is useful for reviewing the
 workbooks but is not required to calculate or generate them. Red Onion needs no
 mail or Google Drive credentials. Keep Dropbox authentication in the Dropbox app.
 
+Store person-specific public-report exclusions in the private operational copy
+of `_program/red_onion_config.local.json`. This JSON object accepts only
+`public_exclude_name_contains`, a list of text patterns added to the shared
+exclusions. Keep the file with the restricted reporting workspace when updating
+the program and exclude it from source commits and public release archives.
+
 ## Choose the workspace
 
 The program uses an explicit `-OperationsRoot` first. Otherwise, it looks for

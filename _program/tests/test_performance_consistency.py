@@ -567,15 +567,19 @@ def test_configured_exclusions_have_reasons_without_matching_name_substrings() -
     latest = location_rows[-1]["week_end"]
     server_rows.extend([
         weekly_server_row(latest, "Taylor Serverton", guests=10, active_days=1),
-        weekly_server_row(latest, "Example Person 01"),
+        weekly_server_row(latest, "Example Person"),
         weekly_server_row(latest, "5050 Server Server2"),
     ])
     config = one_location_config()
+    config["public_exclude_name_contains"] = [
+        *config["public_exclude_name_contains"],
+        "Example Person",
+    ]
     model = metrics.build_performance_consistency_model(server_rows, location_rows, config)
 
     assert row_for(model, "Taylor Serverton")["data_coverage"] == "Insufficient"
     exclusions = {row["raw_user_name"]: row["reason"] for row in model["excluded_rows"]}
-    assert exclusions["Example Person 01"] == "Configured exclusion: Example Person 01"
+    assert exclusions["Example Person"] == "Configured exclusion: Example Person"
     assert exclusions["5050 Server Server2"].startswith("Shared POS identity")
     # The isolated descriptive correction must not change the existing management gate.
     assert metrics.dashboard_excluded(server_rows[-3], config) is True
