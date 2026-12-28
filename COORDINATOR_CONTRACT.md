@@ -9,6 +9,10 @@ health. It does **not** answer whether an incoming reporting set is complete.
 Current run attempts and receipts are internal records. A future adapter must
 implement and test the contract below before a coordinator relies on it.
 
+The workstation-specific [Monday pilot](MONDAY_PILOT.md) is an opt-in adapter
+for reporting to the business owner. The broader shared-coordinator schema
+and management draft flow below remain future design.
+
 ## Ownership and boundaries
 
 Red Onion owns business-date parsing, restaurant coverage, explicit closure

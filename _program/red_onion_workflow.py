@@ -7,7 +7,8 @@ state; no account credentials, machine anchor or Git checkout is required.
 from __future__ import annotations
 
 from argparse import Namespace
-from dataclasses import asdict
+from collections.abc import Iterable, Mapping
+from dataclasses import asdict, dataclass
 from datetime import date
 import math
 from pathlib import Path
@@ -28,6 +29,23 @@ class WorkflowAttention(ValueError):
         super().__init__(message)
         self.outcome = outcome
         self.details = details or {}
+
+
+@dataclass(frozen=True)
+class _ScheduledWeek:
+    week_end: date
+    staged_input_dir: Path
+    confirmed_closed_dates: Mapping[str, Iterable[date]]
+    input_set_id: str | None = None
+
+
+@dataclass
+class _ScheduledSelection:
+    readiness: dict[str, Any]
+    captures: list[Any]
+    incoming: dict[Path, list[Any]]
+    updated: dict[str, dict[str, Any]]
+    selected: dict[str, Path]
 
 
 def business_digest(records: list[Any]) -> str:
@@ -125,7 +143,7 @@ def _business_changes(before: list[Any], after: list[Any]) -> list[dict[str, Any
 
 def _resolve_incoming(
     days: dict[str, dict[str, Any]], incoming: dict[Path, list[Any]],
-    store: ReportStore, args: Namespace,
+    store: ReportStore, args: Namespace, *, scheduled: bool = False,
 ) -> tuple[dict[str, dict[str, Any]], dict[str, Path], list[dict[str, Any]]]:
     """Merge duplicates; a correction is one explicit, fact-bound choice."""
     import red_onion_weekly_metrics as weekly
@@ -170,6 +188,10 @@ def _resolve_incoming(
             })
     if not conflicts:
         return merged, selected_paths, []
+    if scheduled:
+        dates = [item["business_date"] for item in conflicts]
+        raise WorkflowAttention("needs_review", "Conflicting report values require operator review for " + ", ".join(dates) + ".",
+                                {"conflict_dates": dates})
     signature = canonical_json_sha256([
         {"business_date": c["business_date"], "accepted_digest": c["accepted_digest"],
          "options": sorted(o["digest"] for o in c["options"])} for c in conflicts
@@ -275,18 +297,219 @@ def _result(
             print(f"Status could not be saved: {exc}")
 
 
-def run(args: Namespace) -> list[Path]:
+def _period(week_end: date) -> dict[str, str]:
     import red_onion_weekly_metrics as weekly
-    config = load_config(Path(args.config).resolve())
-    store = ReportStore(Path(args.archive_dir), Path(args.output_dir), Path(args.input_dir))
-    for label, path in (("Daily Reports", store.input_dir), ("Finished Reports", store.output_dir), ("Archive", store.archive_dir)):
+    start, end = weekly.week_period_for(week_end)
+    if end != week_end:
+        raise ValueError("A scheduled reporting week must end on Sunday.")
+    return {"start": start.isoformat(), "end": end.isoformat(), "timezone": "America/New_York"}
+
+
+def _report_folders(store: ReportStore, scheduled: _ScheduledWeek | None) -> None:
+    paths = {"Daily Reports": store.input_dir, "Finished Reports": store.output_dir, "Archive": store.archive_dir}
+    if scheduled is not None:
+        paths["Scheduled input"] = scheduled.staged_input_dir
+    for label, path in paths.items():
         if not path.is_dir():
-            raise WorkflowAttention("waiting_for_inputs", f"{label} folder unavailable: {path}. Download the workspace or run setup; no reports were changed.")
-    if len({store.input_dir, store.output_dir, store.archive_dir}) != 3 or any(
-        a.is_relative_to(b) for a in (store.input_dir, store.output_dir, store.archive_dir)
-        for b in (store.input_dir, store.output_dir, store.archive_dir) if a != b
-    ):
+            status = "unavailable" if scheduled else "waiting_for_inputs"
+            raise WorkflowAttention(status, f"{label} folder unavailable: {path}. Download the workspace or run setup; no reports were changed.")
+    if any(a.is_relative_to(b) for label, a in paths.items() for other, b in paths.items() if label != other):
         raise ValueError("Input, output and archive folders must be separate, non-nested directories.")
+
+
+def _effective_closures(
+    config: dict[str, Any], previous: dict[str, Any] | None, scheduled: _ScheduledWeek | None,
+) -> dict[str, list[str]]:
+    approved = {location: set(days) for location, days in (previous or {}).get("confirmed_closed_dates", {}).items()}
+    if scheduled:
+        period = _period(scheduled.week_end)
+        for location, days in scheduled.confirmed_closed_dates.items():
+            if location not in config["locations"]:
+                raise ValueError(f"Confirmed closure names an unknown location: {location}.")
+            for day in days:
+                if not isinstance(day, date) or not period["start"] <= day.isoformat() <= period["end"]:
+                    raise ValueError("Confirmed closures must fall within the exact Tuesday–Sunday reporting week.")
+                approved.setdefault(location, set()).add(day.isoformat())
+    if not approved:
+        return {}
+    combined = {location: set(days) for location, days in config.get("closed_dates", {}).items()}
+    for location, days in approved.items():
+        if location in config["locations"]:
+            combined.setdefault(location, set()).update(days)
+    config["closed_dates"] = {location: sorted(days) for location, days in combined.items()}
+    return {location: sorted(days) for location, days in approved.items() if days}
+
+
+def _methodology() -> dict[str, str]:
+    import red_onion_weekly_metrics as weekly
+    return {"management": weekly.MANAGEMENT_METHODOLOGY_VERSION, "descriptive": weekly.PERFORMANCE_CONSISTENCY_METHODOLOGY_VERSION}
+
+
+def _scheduled_selection(
+    args: Namespace, store: ReportStore, config: dict[str, Any], previous: dict[str, Any] | None,
+    days: dict[str, dict[str, Any]], scheduled: _ScheduledWeek,
+) -> _ScheduledSelection:
+    import red_onion_weekly_metrics as weekly
+    period = _period(scheduled.week_end)
+    start = date.fromisoformat(period["start"])
+    current_end = ((previous or {}).get("period") or {}).get("end")
+    if current_end and current_end > period["end"]:
+        raise WorkflowAttention("needs_review", "A later reporting week is already published. Use historical review for this week.")
+    if (previous or {}).get("pending_report_refresh"):
+        raise WorkflowAttention("needs_review", "Accepted historical inputs need a maintainer refresh before scheduled publication.")
+    captures, incoming = _capture_reports(weekly.daily_report_paths(scheduled.staged_input_dir), config)
+    for path, rows in incoming.items():
+        day = weekly.report_date_for_records(path, rows)
+        if not start <= day <= scheduled.week_end:
+            raise WorkflowAttention("needs_review", f"Staged report contains business date {day.isoformat()} outside the requested week.")
+        try:
+            weekly.validate_daily_location_reconciliation(rows, config)
+        except ValueError as exc:
+            raise WorkflowAttention("needs_review", f"Staged report for {day.isoformat()} needs operator review of store totals.") from exc
+    updated, selected, _ = _resolve_incoming(days, incoming, store, args, scheduled=True)
+    records = _all_records({day: item for day, item in updated.items() if period["start"] <= day <= period["end"]})
+    coverage = weekly.reporting_set_coverage(records, config, start, scheduled.week_end)
+    encoded = {"expected": len(coverage.expected), "observed": len(coverage.received), "declared_closed": len(coverage.closed),
+               "missing": [{"location": location, "business_date": day.isoformat()} for location, day in coverage.missing],
+               "conflicts": list(coverage.conflicts)}
+    if coverage.conflicts:
+        raise WorkflowAttention("needs_review", " ".join(coverage.conflicts), {"coverage": encoded})
+    if coverage.missing:
+        raise WorkflowAttention("waiting_for_inputs", "The exact reporting week is missing restaurant-days.", {"coverage": encoded})
+    configuration_id = weekly.effective_config_sha256(config)
+    base_publication = (previous or {}).get("report_publication_id")
+    input_id = canonical_json_sha256({
+        "period": period, "config": configuration_id, "methodology": _methodology(), "base_publication_id": base_publication,
+        "business_days": {day: item["business_digest"] for day, item in sorted(updated.items()) if period["start"] <= day <= period["end"]},
+    })
+    status = "ready"
+    if current_end == period["end"] and base_publication and not selected:
+        previous_config = (previous or {}).get("config") or {}
+        if weekly.effective_config_sha256(previous_config) != configuration_id or previous.get("methodology") != _methodology():
+            raise WorkflowAttention("needs_review", "The requested week is published under different configuration or methodology. Review before regenerating.", {"coverage": encoded})
+        _scheduled_outputs(store, previous, config, scheduled.week_end)
+        status = "already_processed"
+    readiness = {"status": status, "input_set_id": input_id, "period": period, "coverage": encoded, "issues": [],
+                 "base_publication_id": base_publication, "configuration_id": configuration_id}
+    return _ScheduledSelection(readiness, captures, incoming, updated, selected)
+
+
+def _scheduled_outputs(store: ReportStore, commit: dict[str, Any], config: dict[str, Any], week_end: date) -> list[dict[str, Any]]:
+    published = commit["published_outputs"]
+    targets = [("restaurant", f"Check_Wine_{info['short_code']}{week_end:%m%d%y}.xlsx") for info in config["locations"].values()]
+    targets.append(("master", "master"))
+    outputs = []
+    for role, key in targets:
+        if key not in published:
+            raise RecoveryRequired("The current receipt does not contain the complete reporting set.")
+        entry = published[key]
+        path = child(store.output_dir, entry["name"])
+        snapshot = child(store.archive_dir, entry["snapshot"])
+        if not path.is_file() or not snapshot.is_file():
+            raise RecoveryRequired(f"The current report or archived snapshot is unavailable: {path.name}.")
+        snapshot_sha256 = sha256_file(snapshot)
+        snapshot_commit = json_read(child(snapshot.parent.parent, "commit.json"))
+        evidence = next((item.get("sha256") for item in snapshot_commit.get("outputs", ()) if item.get("name") == path.name), None)
+        canonical_sha256 = sha256_file(path)
+        if evidence != snapshot_sha256 or (role != "master" and canonical_sha256 != evidence):
+            raise RecoveryRequired(f"The current report has changed or its archived snapshot failed verification: {path.name}.")
+        outputs.append({"role": role, "path": str(path), "sha256": canonical_sha256, "size_bytes": path.stat().st_size,
+                        "archive_path": str(snapshot), "archive_sha256": snapshot_sha256, "archive_size_bytes": snapshot.stat().st_size})
+    return outputs
+
+
+def _archived_scheduled_paths(store: ReportStore, previous: dict[str, Any], selection: _ScheduledSelection) -> list[str]:
+    if not selection.captures:
+        return []
+    saved_hashes = set()
+    archived_root = child(store.runs, previous["report_publication_id"] + "/sources")
+    if archived_root.is_dir():
+        saved_hashes.update(sha256_file(child(archived_root, path.name)) for path in archived_root.iterdir() if path.is_file())
+    for report_day in selection.updated.values():
+        source_sha = report_day.get("source_sha256")
+        if source_sha in saved_hashes or not any(capture.fingerprint.sha256 == source_sha for capture in selection.captures):
+            continue
+        archived = child(store.archive_dir, report_day["source"])
+        if archived.is_file() and sha256_file(archived) == source_sha:
+            saved_hashes.add(source_sha)
+    return [str(capture.source) for capture in selection.captures if capture.fingerprint.sha256 in saved_hashes]
+
+
+def _scheduled_arguments(config_path: Path, input_dir: Path, output_dir: Path, archive_dir: Path) -> Namespace:
+    return Namespace(config=config_path, input_dir=input_dir, output_dir=output_dir, archive_dir=archive_dir,
+                     week_start=None, week_end=None)
+
+
+def _require_clean_journals(store: ReportStore) -> None:
+    if any(json_read(path).get("phase") not in {"complete", "rolled_back"} for path in store.runs.glob("*/journal.json")):
+        raise WorkflowAttention("needs_review", "A publication journal needs operator recovery before scheduled reporting.")
+
+
+def inspect_scheduled_week(
+    *, config_path: Path, input_dir: Path, output_dir: Path, archive_dir: Path, staged_input_dir: Path,
+    week_end: date, confirmed_closed_dates: Mapping[str, Iterable[date]] | None = None,
+) -> dict[str, Any]:
+    """Inspect the requested week without modifying operational folders or receipts."""
+    period = _period(week_end)
+    request = _ScheduledWeek(week_end, staged_input_dir.resolve(), confirmed_closed_dates or {})
+    args = _scheduled_arguments(config_path, input_dir, output_dir, archive_dir)
+    try:
+        store = ReportStore(archive_dir, output_dir, input_dir)
+        _report_folders(store, request)
+        config = load_config(config_path.resolve(strict=True))
+        _require_clean_journals(store)
+        previous = store.current()
+        _effective_closures(config, previous, request)
+        days = accepted_days(previous, config) if previous else _bootstrap_history(store, config)[0]
+        readiness = _scheduled_selection(args, store, config, previous, days, request).readiness
+    except (OSError, RuntimeError, ValueError, KeyError, TypeError) as exc:
+        details = exc.details if isinstance(exc, WorkflowAttention) else {}
+        status = exc.outcome if isinstance(exc, WorkflowAttention) else "unavailable" if isinstance(exc, OSError) else "needs_review"
+        readiness = {"status": status, "input_set_id": None, "period": period, "coverage": details.get("coverage"),
+                     "issues": [{"code": status, "message": str(exc)}]}
+    return {"schema_version": 1, "contract": "RedOnionReportingReadinessV1", "project": "red-onion",
+            "checked_at_utc": utc_now(), **readiness}
+
+
+def run_scheduled_week(
+    *, config_path: Path, input_dir: Path, output_dir: Path, archive_dir: Path, staged_input_dir: Path,
+    week_end: date, input_set_id: str, confirmed_closed_dates: Mapping[str, Iterable[date]] | None = None,
+) -> dict[str, Any]:
+    """Revalidate the inspected mail staging under the publication lock and run once."""
+    period = _period(week_end)
+    if not re.fullmatch(r"[a-f0-9]{64}", input_set_id):
+        raise ValueError("A scheduled run requires the inspected reporting-set identity.")
+    request = _ScheduledWeek(week_end, staged_input_dir.resolve(), confirmed_closed_dates or {}, input_set_id)
+    args = _scheduled_arguments(config_path, input_dir, output_dir, archive_dir)
+    failure = None
+    try:
+        run(args, scheduled=request)
+    except (OSError, RuntimeError, ValueError, KeyError, TypeError) as exc:
+        failure = exc
+    recorder = getattr(args, "_run_attempt_recorder", None)
+    details = recorder.details if recorder else {}
+    outcome = recorder.outcome if recorder else None
+    if not outcome:
+        outcome = failure.outcome if isinstance(failure, WorkflowAttention) else "failed_before_publication"
+    issues = [{"code": "publication_warning", "message": message} for message in details.get("warnings", ())]
+    published = outcome in {"published", "published_with_warnings"}
+    if not published and outcome != "already_processed":
+        issues.append({"code": outcome, "message": recorder.message if recorder else str(failure)})
+    return {"schema_version": 1, "contract": "RedOnionReportingResultV1", "project": "red-onion",
+            "completed_at_utc": recorder.completed_at_utc if recorder else utc_now(),
+            "outcome": outcome, "input_set_id": input_set_id, "period": period,
+            "attempt_id": recorder.run_id if recorder else None, "publication_id": details.get("publication_id"),
+            "published_this_attempt": published, "changed_weeks": details.get("changed_weeks", []),
+            "outputs": details.get("output_records", []), "issues": issues, "coverage": details.get("coverage"),
+            "local_publication": "committed" if published else "unchanged" if outcome == "already_processed" else "not_committed",
+            "accepted_staged_paths": details.get("accepted_staged_paths", []), "cloud_sync": "not_checked"}
+
+
+def run(args: Namespace, *, scheduled: _ScheduledWeek | None = None) -> list[Path]:
+    import red_onion_weekly_metrics as weekly
+    config = load_config(Path(args.config).resolve(strict=scheduled is not None))
+    store = ReportStore(Path(args.archive_dir), Path(args.output_dir), Path(args.input_dir))
+    _report_folders(store, scheduled)
     run_id = str(uuid.uuid4())
     with weekly.workflow_run_lock(store.archive_dir):
         recorder = RunAttemptRecorder(
@@ -297,11 +520,16 @@ def run(args: Namespace) -> list[Path]:
         recorder.details["workflow"] = "portable-v1"
         args._run_attempt_recorder = recorder
         try:
-            warnings = store.recover()
+            if scheduled:
+                _require_clean_journals(store)
+                warnings = []
+            else:
+                warnings = store.recover()
             previous = store.current()
+            confirmed_closed = _effective_closures(config, previous, scheduled)
             days, bootstrap_captures = (accepted_days(previous, config), []) if previous else _bootstrap_history(store, config)
             recorder.update(RunStage.READING_INPUTS, "Reading accepted history and incoming reports.")
-            return _run_locked(args, config, store, recorder, previous, days, warnings, bootstrap_captures)
+            return _run_locked(args, config, store, recorder, previous, days, warnings, bootstrap_captures, scheduled, confirmed_closed)
         except WorkflowAttention as exc:
             _result(recorder, exc.outcome, str(exc), details=exc.details)
             if exc.outcome == "waiting_for_inputs":
@@ -318,7 +546,13 @@ def run(args: Namespace) -> list[Path]:
             if current is not None and current["run_id"] == run_id:
                 paths = [child(store.output_dir, item["name"]) for item in current["outputs"]]
                 outcome = {"history_import": "history_imported", "duplicate_receipt": "already_processed"}.get(current.get("operation"), "published_with_warnings")
-                _result(recorder, outcome, "The reporting receipt committed; follow-up is needed.", details={"warnings": [str(exc)], "publication_id": current.get("report_publication_id")})
+                details = {"warnings": [str(exc)], "publication_id": current.get("report_publication_id")}
+                if scheduled:
+                    try:
+                        details["output_records"] = _scheduled_outputs(store, current, config, scheduled.week_end)
+                    except (OSError, RuntimeError, ValueError, KeyError, TypeError) as output_exc:
+                        details["warnings"].append(str(output_exc))
+                _result(recorder, outcome, "The reporting receipt committed; follow-up is needed.", details=details)
                 return paths
             outcome = "needs_review" if isinstance(exc, (RecoveryRequired, ValueError)) else "failed_before_publication"
             _result(recorder, outcome, str(exc))
@@ -328,7 +562,7 @@ def run(args: Namespace) -> list[Path]:
 def _run_locked(
     args: Namespace, config: dict[str, Any], store: ReportStore, recorder: RunAttemptRecorder,
     previous: dict[str, Any] | None, days: dict[str, dict[str, Any]], warnings: list[str],
-    bootstrap_captures: list[Any],
+    bootstrap_captures: list[Any], scheduled: _ScheduledWeek | None, confirmed_closed: dict[str, list[str]],
 ) -> list[Path]:
     import red_onion_weekly_metrics as weekly
     rebuild = bool(getattr(args, "rebuild_from_history", False))
@@ -336,8 +570,25 @@ def _run_locked(
     migration_roots = [Path(p).resolve() for p in (getattr(args, "migrate_history_from", None) or [])]
     if migration_only and not migration_roots:
         raise ValueError("History import requires at least one --migrate-history-from folder.")
-    active_paths = [] if rebuild or migration_only else weekly.daily_report_paths(store.input_dir)
+    selection = _scheduled_selection(args, store, config, previous, days, scheduled) if scheduled else None
+    if selection:
+        unchanged = selection.readiness["status"] == "already_processed"
+        original_token = (previous or {}).get("scheduled_input_set_id") if unchanged else None
+        if scheduled.input_set_id not in {selection.readiness["input_set_id"], original_token}:
+            raise WorkflowAttention("needs_review", "The inspected reporting set changed. Inspect the exact week again.")
+        if unchanged:
+            outputs = _scheduled_outputs(store, previous, config, scheduled.week_end)
+            _result(recorder, "already_processed", "The verified publication already covers this reporting week.", details={
+                "publication_id": previous["report_publication_id"], "output_records": outputs,
+                "accepted_staged_paths": _archived_scheduled_paths(store, previous, selection), "warnings": warnings,
+                "coverage": selection.readiness["coverage"],
+            })
+            return [Path(entry["path"]) for entry in outputs]
+    active_paths = [] if rebuild or migration_only or scheduled else weekly.daily_report_paths(store.input_dir)
     active_captures, incoming = _capture_reports(active_paths, config)
+    scheduled_captures = selection.captures if selection else []
+    if selection:
+        incoming = selection.incoming
     migration_paths: list[Path] = []
     for root in migration_roots:
         if not root.is_dir():
@@ -351,7 +602,7 @@ def _run_locked(
         weekly.validate_daily_location_reconciliation(rows, config)
         if any(not weekly.is_operating_day(row.report_date) for row in rows):
             raise ValueError(f"{path.name} is not a Tuesday-Sunday business-day report.")
-    explicit_period = bool(args.week_start or args.week_end)
+    explicit_period = bool(args.week_start or args.week_end or scheduled)
     bootstrap_only = bool(
         previous is None and days and not incoming and not rebuild
         and not migration_only and not migration_roots and not explicit_period
@@ -367,13 +618,19 @@ def _run_locked(
     if active_paths:
         # A wrong-period attachment must not silently select a different week.
         weekly.active_week_for_paths({p: incoming[p] for p in active_paths})
-    updated, selected, correction_receipts = _resolve_incoming(days, incoming, store, args)
+    if selection:
+        updated, selected, correction_receipts = selection.updated, selection.selected, []
+    else:
+        updated, selected, correction_receipts = _resolve_incoming(days, incoming, store, args)
     records = _all_records(updated)
     weekly.validate_daily_location_reconciliation(records, config)
     if records:
         weekly.validated_data_quality_coverage(records, min(r.report_date for r in records), max(r.report_date for r in records))
     affected_weeks = {weekly.week_period_for(date.fromisoformat(day))[1] for day in selected}
-    if not migration_only:
+    if scheduled:
+        latest_start, latest_end = weekly.week_period_for(scheduled.week_end)
+        affected_weeks = {latest_end}
+    elif not migration_only:
         chosen_period = None
         if explicit_period:
             chosen_period = weekly.selected_public_dates(records, args.week_start, args.week_end)
@@ -438,8 +695,9 @@ def _run_locked(
     run_root.mkdir(parents=True, exist_ok=False)
     cleanup_inputs = []
     source_refs: dict[Path, str] = {}
-    for index, capture in enumerate([*active_captures, *migration_captures]):
-        relative = f"Reporting State/runs/{run_id}/sources/{index:04d}-{capture.source.name}"
+    for index, capture in enumerate([*active_captures, *migration_captures, *scheduled_captures]):
+        source_name = f"{index:04d}{capture.source.suffix.lower()}" if scheduled else f"{index:04d}-{capture.source.name}"
+        relative = f"Reporting State/runs/{run_id}/sources/{source_name}"
         destination = child(store.archive_dir, relative)
         if atomic_bytes(destination, capture.content, exclusive=True) != capture.fingerprint.sha256:
             raise OSError(f"Could not verify saved input {capture.source.name}.")
@@ -463,7 +721,7 @@ def _run_locked(
     stage = child(run_root, "staging")
     stage.mkdir()
     current_config = {k: v for k, v in config.items() if not k.startswith("_")}
-    current_methodology = {"management": weekly.MANAGEMENT_METHODOLOGY_VERSION, "descriptive": weekly.PERFORMANCE_CONSISTENCY_METHODOLOGY_VERSION}
+    current_methodology = _methodology()
     no_business_change = (
         not selected and previous is not None and not rebuild and not migration_only and not explicit_period and not pending_refresh
         and previous.get("config") == current_config and previous.get("methodology") == current_methodology
@@ -491,7 +749,7 @@ def _run_locked(
                 name: sha256_file(store.output_dir / name) if (store.output_dir / name).exists() else None
                 for name in planned_names
             }
-            weekly.assert_staging_capacity(store.output_dir, store.archive_dir, tuple(active_captures))
+            weekly.assert_staging_capacity(store.output_dir, store.archive_dir, tuple(active_captures + scheduled_captures))
             recorder.update(RunStage.BUILDING_WORKBOOKS, "Building a complete reporting set and preserving management input.")
             for end in sorted(affected_weeks):
                 start, _ = weekly.week_period_for(end)
@@ -510,6 +768,10 @@ def _run_locked(
         if current_master is not None and sha256_file(current_master) != current_master_hash:
             raise RecoveryRequired("Management inputs changed while the report was building. Rerun to preserve the latest edits.")
         weekly.verify_captured_active_inputs(active_captures, store.input_dir)
+        if scheduled:
+            weekly.verify_captured_active_inputs(scheduled_captures, scheduled.staged_input_dir)
+            if set(weekly.daily_report_paths(scheduled.staged_input_dir)) != set(selection.incoming):
+                raise RecoveryRequired("New inputs arrived in scheduled staging during publication. Inspect the reporting set again.")
         for capture in [*migration_captures, *bootstrap_captures]:
             if sha256_file(capture.source) != capture.fingerprint.sha256:
                 raise RecoveryRequired(f"History input changed during import: {capture.source.name}")
@@ -537,6 +799,10 @@ def _run_locked(
             ) if migration_only else False,
             "pending_report_weeks": [d.isoformat() for d in sorted(affected_weeks | pending_weeks)] if migration_only else [],
         }
+        if confirmed_closed:
+            commit["confirmed_closed_dates"] = confirmed_closed
+        if scheduled:
+            commit["scheduled_input_set_id"] = scheduled.input_set_id
         recorder.update(RunStage.PUBLISHING, "Validated reports are being published with a recovery journal.")
         final, cleanup_warnings = store.publish(
             run_id, staged_paths, commit, cleanup_inputs, output_expected,
@@ -544,10 +810,15 @@ def _run_locked(
         warnings.extend(cleanup_warnings)
         outcome = "already_processed" if no_business_change else "history_imported" if migration_only else "published_with_warnings" if warnings else "published"
         message = "Inputs were already processed; no reports were regenerated." if no_business_change else "History imported without generating reports." if migration_only else "Complete reports published successfully."
-        _result(recorder, outcome, message, details={
+        details = {
             "publication_id": commit["report_publication_id"], "period": commit["period"], "changed_weeks": commit["changed_weeks"],
             "generated_files": [p.name for p in final], "warnings": warnings,
-        })
+        }
+        if scheduled:
+            details["output_records"] = _scheduled_outputs(store, commit, config, scheduled.week_end)
+            details["accepted_staged_paths"] = [str(capture.source) for capture in scheduled_captures]
+            details["coverage"] = selection.readiness["coverage"]
+        _result(recorder, outcome, message, details=details)
         print(f"Outcome: {outcome}. {message}")
         for warning in warnings:
             print("Warning: " + warning)

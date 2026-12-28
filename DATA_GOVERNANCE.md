@@ -169,8 +169,8 @@ derived `Check_Wine` workbooks, `No Data Available` workbooks, legacy
 incompatible schemas, conflicting same-date files, and other report families.
 Only complete Tuesday-Sunday weeks from the original TM reports may enter the
 calibration cohort. Remove temporary staging copies after the canonical history
-migration and rebuild verify. No recurring Gmail connector, credentials, or
-mailbox metadata belong in this repository or normal weekly workflow.
+migration and rebuild verify. Mailbox credentials and real mailbox metadata
+stay outside this repository. The normal operator workflow does not scan mail.
 
 ## Corrections, Disputes, and Access Changes
 
@@ -195,6 +195,7 @@ calibration contract, validation history, and change cadence.
 The future shared-coordinator interface is [design only](COORDINATOR_CONTRACT.md).
 It must preserve AOL as the read/unread authority, keep Gmail as its mirror,
 leave existing gift-card Micros intake separate, and create management emails
-only as drafts for review. This repository currently performs no recurring mail
-scan, notification send, draft creation, or schedule activation. The existing
-two-stage local evidence approval remains separate from ordinary reporting.
+only as drafts for review. The optional [Monday pilot](MONDAY_PILOT.md) delivers
+the two ordinary store snapshots to the verified business owner's AOL inbox.
+The existing two-stage local evidence approval applies to the restricted
+management workbook and private evidence.
