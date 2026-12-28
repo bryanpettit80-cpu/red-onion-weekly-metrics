@@ -8,6 +8,10 @@ from hashlib import sha256
 import json
 import os
 from pathlib import Path
+import re
+import shutil
+import struct
+import subprocess
 import tempfile
 from zipfile import BadZipFile
 
@@ -16,6 +20,7 @@ from xlrd.biffh import XLRDError
 from red_onion_config import load_config
 from red_onion_pilot_mail import open_pilot_mail
 from red_onion_runtime import utc_now, write_json_atomic
+from red_onion_slide_data import write_slide_data
 from red_onion_transactions import atomic_bytes
 from red_onion_weekly_metrics import parse_daily_report, report_date_for_records, workflow_run_lock
 from red_onion_workflow import inspect_scheduled_week, run_scheduled_week
@@ -26,6 +31,7 @@ READY = {"ready", "already_processed"}
 DIRECTORIES = {"input_dir": "01 Daily Reports - Drop Here", "output_dir": "02 Finished Reports",
                "archive_dir": "03 Archive"}
 ATTACHMENT_LIMIT = 16 * 1024 * 1024
+SLIDE_SCREENS = {"RVA": "RuthsChrisMidlothianKitchen", "VB": "RuthsChrisVBKitchen"}
 
 
 def _sunday(value: str) -> date:
@@ -140,6 +146,46 @@ def _snapshots(result: dict, week_end: date, archive: Path, scratch: Path) -> li
     return paths
 
 
+def _slide_assets(*, publication_id: str, week_end: date, attachments: list[Path], week_root: Path) -> dict:
+    """Render the kitchen-screen artwork separately from report and email delivery."""
+    if not re.fullmatch(r"[a-f0-9-]{36}", publication_id):
+        raise ValueError("The published Red Onion report has an invalid publication ID.")
+    receipt_path = week_root / "ez-ad-tv-pending.json"
+    directory = week_root / "slides" / publication_id
+    outputs = {store: directory / f"Red_Onion_Server_Performance_{store}_{week_end.isoformat()}.png"
+               for store in SLIDE_SCREENS}
+    if receipt_path.is_file():
+        prior = json.loads(receipt_path.read_text(encoding="utf-8"))
+        if (prior.get("publication_id") == publication_id and set(prior.get("images", {})) == outputs.keys()
+                and all(path.is_file() and sha256(path.read_bytes()).hexdigest() == prior["images"][store]["sha256"]
+                        for store, path in outputs.items())):
+            return prior
+
+    windows_powershell = shutil.which("powershell.exe")
+    if not windows_powershell:
+        raise RuntimeError("The Red Onion TV artwork renderer requires Windows PowerShell.")
+    directory.mkdir(parents=True, exist_ok=True)
+    data = write_slide_data(week_end, attachments, directory / "data.json")
+    renderer = Path(__file__).with_name("Export-PerformanceSlides.ps1")
+    process = subprocess.run(
+        [windows_powershell, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(renderer),
+         "-InputJson", str(data), "-OutputDirectory", str(directory)], capture_output=True, timeout=90,
+    )
+    if process.returncode:
+        raise RuntimeError("The Red Onion TV artwork renderer did not complete.")
+    images = {}
+    for store, path in outputs.items():
+        content = path.read_bytes()
+        if (len(content) < 24 or content[:8] != b"\x89PNG\r\n\x1a\n"
+                or struct.unpack_from(">II", content, 16) != (1920, 1080)):
+            raise ValueError("The kitchen-screen artwork does not have the expected PNG dimensions.")
+        images[store] = {"screen": SLIDE_SCREENS[store], "path": str(path), "sha256": sha256(content).hexdigest()}
+    record = {"week_end": week_end.isoformat(), "publication_id": publication_id, "images": images,
+              "status": "ready_for_ez_ad_tv"}
+    write_json_atomic(receipt_path, record)
+    return record
+
+
 def _deliver(mail, week_end: date, week_root: Path, paths: list[Path], *, held: bool = False) -> str:
     message_type = "held" if held else "weekly"
     receipt = week_root / ("delivery-held-aol.json" if held else "delivery-aol.json")
@@ -229,13 +275,12 @@ def main(argv: list[str] | None = None) -> int:
                                                   staged_mail, week_root)
                         record["mail_read_errors"] = failures
                         attachments = _snapshots(result, week_end, paths["archive_dir"], scratch)
-                        record["slides"] = "awaiting_verified_ez_ad_tv_access"
-                        write_json_atomic(week_root / "ez-ad-tv-pending.json", {
-                            "week_end": week_end.isoformat(), "publication_id": result["publication_id"],
-                            "store_workbooks": [row for row in result["outputs"]
-                                                if Path(row["path"]).name in {file.name for file in attachments}],
-                            "status": record["slides"],
-                        })
+                        try:
+                            slides = _slide_assets(publication_id=result["publication_id"], week_end=week_end,
+                                                   attachments=attachments, week_root=week_root)
+                            record["slides"] = slides["status"]
+                        except (OSError, RuntimeError, ValueError, KeyError, subprocess.TimeoutExpired) as exc:
+                            record.update(slides="rendering_held", slide_error=str(exc))
                         if args.deliver:
                             record["delivery"] = _deliver(mail, week_end, week_root, attachments)
                         complete = not failures and record["delivery"] != "held_prior_send_uncertain"

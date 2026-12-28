@@ -2,6 +2,7 @@ from datetime import date
 from hashlib import sha256
 import json
 from pathlib import Path
+import struct
 from types import SimpleNamespace
 
 import pytest
@@ -88,3 +89,32 @@ def test_hold_and_report_have_independent_delivery_receipts(tmp_path):
     assert mail.delivered[1][0] == "red-onion-weekly-aol-2026-12-27"
     assert mail.delivered[1][-1] == [path.name for path in paths]
     assert "Dropbox" not in mail.delivered[1][2]
+
+
+def test_tv_artwork_stays_bound_to_the_publication_and_preserves_screen_receipts(tmp_path, monkeypatch):
+    commands = []
+    def slide_data(_, __, output):
+        output.write_text("{}", encoding="utf-8")
+        return output
+
+    def render(command, **kwargs):
+        commands.append(command)
+        output = Path(command[-1])
+        png = b"\x89PNG\r\n\x1a\n" + b"\0\0\0\rIHDR" + struct.pack(">II", 1920, 1080)
+        for store in ("RVA", "VB"):
+            (output / f"Red_Onion_Server_Performance_{store}_2026-12-27.png").write_bytes(png)
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(pilot, "write_slide_data", slide_data)
+    monkeypatch.setattr(pilot.shutil, "which", lambda _: "powershell.exe")
+    monkeypatch.setattr(pilot.subprocess, "run", render)
+    request = {"publication_id": "2eb48c80-f70e-4c87-bc51-c82f3898e6ab", "week_end": WEEK,
+               "attachments": [], "week_root": tmp_path}
+    result = pilot._slide_assets(**request)
+    assert result["status"] == "ready_for_ez_ad_tv"
+    assert result["images"]["VB"]["screen"] == "RuthsChrisVBKitchen"
+    path = tmp_path / "ez-ad-tv-pending.json"
+    result["status"] = "assigned_to_screens"
+    path.write_text(json.dumps(result), encoding="utf-8")
+    assert pilot._slide_assets(**request)["status"] == "assigned_to_screens"
+    assert len(commands) == 1

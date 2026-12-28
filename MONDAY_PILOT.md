@@ -6,7 +6,7 @@ The pilot looks for original Marketing Vitals daily workbooks and validates thei
 
 After a verified publication, the pilot records the accepted sources and marks those unread Gmail/AOL messages read. The owner-only AOL digest attaches the two published Check & Wine Excel workbooks. It verifies the attached bytes using the publication receipt. The management master and private evidence are kept in the reporting workspace. An incomplete report can send a separate, attachment-free notice at the last Monday retry.
 
-The pilot creates a private `ez-ad-tv-pending.json` receipt for each completed week. It records the publication ID and the two store snapshots suitable for the existing display-update workflow. Screen publishing requires a verified EZ-AD TV account, correct existing playlist targets, and a supported update method. An offline player can remain on a previous slide after the dashboard has updated.
+The pilot renders two 1920×1080 Server Performance images from the verified store snapshots and records them in a private `ez-ad-tv-pending.json` receipt with the publication ID. Only the location, display name, check average, and wine percentage appear. The images target the existing Richmond and Virginia Beach kitchen screens. A separate device-only Codex automation is scheduled for Mondays at 3:30 p.m. Eastern to verify the weekly receipt and assign the images in the signed-in EZ-AD TV dashboard. An offline player may display an earlier slide until it reconnects and syncs. Rendering problems are recorded separately from workbook delivery.
 
 ## Setup verification
 
